@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import calendar
 import html
+import re
 from datetime import datetime
 
 from bot.dates import (
@@ -20,6 +21,7 @@ from bot.dates import (
     parse_birth_date,
     sort_by_upcoming,
 )
+from bot.notes import item_key, note_items
 
 # Characters with a meaning in Rich Markdown (emphasis, spoilers, marks, tables, links,
 # inline HTML, math, footnotes, entities). Escaping any ASCII punctuation is valid GFM.
@@ -51,6 +53,7 @@ MAX_REMIND_DAYS = 365
 MAX_NAME_LENGTH = 64
 MAX_NOTE_LENGTH = 1000
 NOTE_PREVIEW_LENGTH = 160
+NOTE_ITEMS_SHOWN = 40
 BRIEF_LINES = 8
 BRIEF_HORIZON = 31
 LIST_PAGE_SIZE = 40
@@ -270,7 +273,7 @@ def note_quote(note: str) -> str:
 
 def note_preview(note: str) -> str:
     """The note on one line, cut to fit under a person in the digest."""
-    flat = " ".join(note.split())
+    flat = "; ".join(note_items(note))
     if len(flat) > NOTE_PREVIEW_LENGTH:
         flat = flat[:NOTE_PREVIEW_LENGTH - 1].rstrip() + "…"
     return f"> {md(flat)}"
@@ -351,8 +354,9 @@ def render_help() -> str:
         "новым именем `Дмитрий` или тегом `@dima`. Чтобы убрать тег, ответьте `без тега`.",
         "",
         "**Заметки.** Идею подарка или что угодно ещё запишите кнопкой «Добавить заметку» "
-        "в карточке или ответом на неё: `заметка: книга про горы`. Заметка придёт вместе "
-        "с напоминанием.",
+        "в карточке или ответом на неё: `+ книга про горы`. Новое дописывается к старому, "
+        "каждая строка — отдельный пункт; лишнее убирается там же, в «Изменить заметку». "
+        "Заметка придёт вместе с напоминанием.",
         "",
         "**Напоминания.** Утром в выбранное время приходит одна сводка: кому сегодня, "
         "завтра, через неделю. Время и дни настраиваются в «Напоминаниях».",
@@ -460,20 +464,33 @@ def render_person(
     buttons.append(cb("Удалить", f"del:{b_id}"))
     lines.append(footer(
         "Чтобы исправить, ответьте на это сообщение: `13.11.1988`, `Дмитрий` или `@dima`. "
+        "Ответ `+ книга` допишет заметку. "
         f"Дату можно {link('выбрать в календаре', f'edit_date:{b_id}')}."
     ))
     return screen(lines, row(*buttons))
 
 
-def render_note_prompt(b_id: int, name: str, note: str | None) -> str:
-    lines = [f"Заметка про **{md(name)}**", ""]
-    if note:
-        lines += [note_quote(note), "", "Пришлите новый текст — он заменит этот.", ""]
+def _note_line(b_id: int, item: str) -> str:
+    # "1. book" would start a nested list.
+    text = re.sub(r"^(\d+)([.)])", r"\1\\\2", md(item))
+    return f"- {text} {link('убрать', f'note_rm:{b_id}:{item_key(item)}')}"
+
+
+def render_note_prompt(b_id: int, name: str, note: str | None, notice: str | None = None) -> str:
+    lines = []
+    _notice(lines, notice)
+    lines += [f"Заметка про **{md(name)}**", ""]
+    items = note_items(note)
+    if items:
+        lines += [_note_line(b_id, item) for item in items[:NOTE_ITEMS_SHOWN]]
+        if len(items) > NOTE_ITEMS_SHOWN:
+            lines += ["", f"И ещё {len(items) - NOTE_ITEMS_SHOWN}."]
+        lines += ["", "Напишите, что добавить. Каждая строка станет отдельным пунктом.", ""]
     else:
         lines += ["Напишите, что не хочется забыть: идею подарка, размер, что любит.", ""]
     lines.append(footer("Заметка видна в карточке и приходит вместе с напоминанием о дне рождения."))
-    buttons = [cb("Удалить заметку", f"note_del:{b_id}")] if note else []
-    return screen(lines, row(*buttons) if buttons else "", back_row())
+    done = back_row(f"note_done:{b_id}", "Готово") if items or notice else back_row()
+    return screen(lines, row(cb("Удалить всю заметку", f"note_del:{b_id}")) if items else "", done)
 
 
 def render_deleted(b_id: int, name: str) -> str:

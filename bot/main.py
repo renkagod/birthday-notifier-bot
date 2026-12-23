@@ -54,6 +54,7 @@ from bot.dates import (
     parse_natural_date,
     sort_by_name,
 )
+from bot.notes import append_items, note_items, remove_item
 from bot.scheduler import check_birthdays
 
 load_dotenv()
@@ -74,7 +75,7 @@ LEGACY_CANCEL_TEXT = "❌ Отмена"
 TAG_RE = re.compile(r"@\w{1,32}")
 NO_TAG = {"без тега", "убрать тег", "-"}
 DAYS_RE = re.compile(r"(?:за\s*)?(\d{1,3})(?:\s*(?:дн\w*|день))?")
-NOTE_RE = re.compile(r"(?:заметка|note)\s*[:—-]\s*(.+)", re.IGNORECASE | re.DOTALL)
+NOTE_RE = re.compile(r"(?:(?:заметка|note)\s*[:—-]|\+)\s*(.+)", re.IGNORECASE | re.DOTALL)
 STALE = "Этот шаг устарел, начните заново."
 
 BOT_COMMANDS = [
@@ -310,22 +311,26 @@ def clean_note(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.strip().splitlines())
 
 
-async def save_note(message: Message, state: FSMContext, b_id: int, text: str):
+async def add_to_note(message: Message, state: FSMContext, b_id: int, text: str):
+    """Append the lines of the text to the note."""
     user_id = message.from_user.id
     row = get_user_birthday(b_id, user_id)
     if not row:
         await state.clear()
         return await show(message, "Этой записи уже нет.")
-    note = clean_note(text)
-    if not note:
-        return await show(message, "Пустая заметка. Напишите текст или нажмите «Отмена».")
-    if len(note) > screens.MAX_NOTE_LENGTH:
-        return await show(message, f"Заметка слишком длинная: не больше {screens.MAX_NOTE_LENGTH} символов.")
+    if not note_items(text):
+        return await show(message, "Пустая заметка. Напишите текст или нажмите /cancel.")
     old_note = get_note(b_id)
+    note = append_items(old_note, text)
+    if len(note) > screens.MAX_NOTE_LENGTH:
+        return await show(message, (
+            f"Не помещается: вся заметка — не больше {screens.MAX_NOTE_LENGTH} символов, "
+            f"а получилось {len(note)}. Сократите текст или уберите лишнее."
+        ))
     keep(edited, (user_id, b_id), (row[2], row[3], row[4], old_note))
     set_note(b_id, note)
-    undo = screens.link("Вернуть как было" if old_note else "Отменить", f"revert:{b_id}")
-    await show_person(message, state, b_id, notice=f"Записал заметку. {undo}")
+    done = "Дописал в заметку." if old_note else "Записал заметку."
+    await show_person(message, state, b_id, notice=f"{done} {screens.link('Отменить', f'revert:{b_id}')}")
 
 
 async def apply_settings_text(message: Message, state: FSMContext, text: str) -> bool:
@@ -362,11 +367,11 @@ def replied_ref(message: Message) -> dict | bool:
 async def msg_reply(message: Message, state: FSMContext, ref: tuple):
     text = " ".join(message.text.split())
     if ref[0] == "note":
-        return await save_note(message, state, ref[1], message.text)
+        return await add_to_note(message, state, ref[1], message.text)
     if ref[0] == "person":
         note = NOTE_RE.fullmatch(message.text.strip())
         if note:
-            return await save_note(message, state, ref[1], note.group(1))
+            return await add_to_note(message, state, ref[1], note.group(1))
         return await apply_person_reply(message, state, ref[1], text)
     if await apply_settings_text(message, state, text):
         return
@@ -530,18 +535,45 @@ async def cb_edit_date(callback: CallbackQuery, state: FSMContext):
     await show(callback, screens.render_decade_picker(row[2], datetime.date.today().year), new=True)
 
 
+async def show_note(callback: CallbackQuery, state: FSMContext, b_id: int, name: str, *, notice=None, new=False):
+    """The note as a list to add to (by typing) and remove from (by buttons)."""
+    await state.clear()
+    await state.set_state(AppStates.noting)
+    await state.update_data(note_b_id=b_id)
+    sent = await show(callback, screens.render_note_prompt(b_id, name, get_note(b_id), notice), new=new)
+    if sent:
+        remember_message(callback.from_user.id, sent.message_id, "note", b_id)
+
+
 @dp.callback_query(F.data.startswith("note:"))
 async def cb_note(callback: CallbackQuery, state: FSMContext):
+    b_id = cb_id(callback.data)
+    row = get_user_birthday(b_id, callback.from_user.id)
+    if not row:
+        return await show(callback, "Этой записи уже нет.")
+    await show_note(callback, state, b_id, row[2], new=True)
+
+
+@dp.callback_query(F.data.startswith("note_rm:"))
+async def cb_note_remove(callback: CallbackQuery, state: FSMContext):
     user_id, b_id = callback.from_user.id, cb_id(callback.data)
     row = get_user_birthday(b_id, user_id)
     if not row:
         return await show(callback, "Этой записи уже нет.")
-    await state.clear()
-    await state.set_state(AppStates.noting)
-    await state.update_data(note_b_id=b_id)
-    sent = await show(callback, screens.render_note_prompt(b_id, row[2], get_note(b_id)), new=True)
-    if sent:
-        remember_message(user_id, sent.message_id, "note", b_id)
+    old_note = get_note(b_id)
+    removed = remove_item(old_note, callback.data.split(":")[2])
+    if not removed:
+        return await show_note(callback, state, b_id, row[2], notice="Этого пункта уже нет.")
+    note, item = removed
+    keep(edited, (user_id, b_id), (row[2], row[3], row[4], old_note))
+    set_note(b_id, note)
+    await show_note(callback, state, b_id, row[2],
+                    notice=f"Убрал: {screens.md(item)}. {screens.link('Вернуть', f'revert:{b_id}')}")
+
+
+@dp.callback_query(F.data.startswith("note_done:"))
+async def cb_note_done(callback: CallbackQuery, state: FSMContext):
+    await show_person(callback, state, cb_id(callback.data), new=False)
 
 
 @dp.callback_query(F.data.startswith("note_del:"))
@@ -561,7 +593,7 @@ async def msg_note(message: Message, state: FSMContext):
     b_id = (await state.get_data()).get("note_b_id")
     if b_id is None:
         return await route_text(message, state)
-    await save_note(message, state, b_id, message.text)
+    await add_to_note(message, state, b_id, message.text)
 
 
 # Flows started on the previous interface: a typed name or date still applies.
